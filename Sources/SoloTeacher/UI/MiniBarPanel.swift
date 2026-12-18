@@ -6,18 +6,18 @@ import SwiftUI
 final class MiniBarPanelController {
     private var panel: NSPanel?
 
-    func show(model: AppModel) {
+    func show(model: AppModel, onOpenControls: @escaping () -> Void = {}) {
         if let existing = panel {
             existing.orderFrontRegardless()
             return
         }
 
-        let contentView = MiniBarContentView(model: model)
+        let contentView = MiniBarContentView(model: model, onOpenControls: onOpenControls)
         let hostingView = NSHostingView(rootView: contentView)
-        hostingView.frame = NSRect(x: 0, y: 0, width: 276, height: 44)
+        hostingView.frame = NSRect(x: 0, y: 0, width: 304, height: 44)
 
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 276, height: 44),
+            contentRect: NSRect(x: 0, y: 0, width: 304, height: 44),
             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -34,7 +34,7 @@ final class MiniBarPanelController {
         // Position near top-center of main screen by default.
         if let screen = NSScreen.main {
             let visible = screen.visibleFrame
-            let x = visible.midX - 138
+            let x = visible.midX - 152
             let y = visible.maxY - 62
             panel.setFrameOrigin(NSPoint(x: x, y: y))
         }
@@ -47,9 +47,9 @@ final class MiniBarPanelController {
         panel?.orderOut(nil)
     }
 
-    func updateVisibility(visible: Bool, model: AppModel) {
+    func updateVisibility(visible: Bool, model: AppModel, onOpenControls: @escaping () -> Void = {}) {
         if visible {
-            show(model: model)
+            show(model: model, onOpenControls: onOpenControls)
         } else {
             hide()
         }
@@ -58,6 +58,7 @@ final class MiniBarPanelController {
 
 struct MiniBarContentView: View {
     @Bindable var model: AppModel
+    var onOpenControls: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 10) {
@@ -105,9 +106,22 @@ struct MiniBarContentView: View {
             }
             .buttonStyle(.plain)
             .help("Toggle Hear Everyone (\(model.shortcutLabel))")
+
+            Button {
+                onOpenControls()
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open SoloTeacher controls")
+            .help("Open SoloTeacher controls")
         }
         .padding(.horizontal, 12)
-        .frame(width: 276, height: 44)
+        .frame(width: 304, height: 44)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(
             Capsule()
@@ -125,13 +139,20 @@ struct MiniBarContentView: View {
     }
 
     private var volumeLabel: String {
-        let pct = Int(round(model.appliedGain * 100))
         switch model.decision.mode {
-        case .bypassed: return "Hear Everyone · \(pct)%"
-        case .teacherSpeaking: return "Teacher · \(pct)%"
-        case .studentSpeaking: return pct == 0 ? "Student · Muted" : "Ducked · \(pct)%"
-        case .idle: return "Ready · \(pct)%"
-        case .noTeacherSelected: return "Pick teacher · \(pct)%"
+        case .bypassed:
+            return "Hear Everyone · 100%"
+        case .teacherSpeaking:
+            return "Teacher · \(Int(round(model.settings.teacherVolume * 100)))%"
+        case .studentSpeaking:
+            let pct = Int(round(model.settings.studentVolume * 100))
+            return pct == 0 ? "Student · Muted" : "Ducked · \(pct)%"
+        case .idle:
+            return model.isZoomInMeetingOnAnotherSpace
+                ? "Zoom on other Space"
+                : "Ready · \(Int(round(model.settings.teacherVolume * 100)))%"
+        case .noTeacherSelected:
+            return "Pick teacher · 100%"
         }
     }
 }

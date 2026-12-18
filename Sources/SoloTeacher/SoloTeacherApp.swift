@@ -20,14 +20,17 @@ struct SoloTeacherMain {
         if let shotIndex = args.firstIndex(of: "--shot"), args.indices.contains(shotIndex + 1) {
             let outputPath = args[shotIndex + 1]
             let isMiniBar = args.contains("--minibar")
-            runRenderShot(to: outputPath, miniBar: isMiniBar)
+            let teacherActive = args.contains("--teacher-active")
+            let darkAppearance = args.contains("--dark")
+            runRenderShot(to: outputPath, miniBar: isMiniBar, teacherActive: teacherActive, dark: darkAppearance)
             return
         }
 
         let demoMode = args.contains("--demo")
+        let openControlsOnLaunch = args.contains("--open")
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory) // Menu bar app with no Dock icon
-        let delegate = AppDelegate(demoMode: demoMode)
+        let delegate = AppDelegate(demoMode: demoMode, openControlsOnLaunch: openControlsOnLaunch)
         app.delegate = delegate
         app.run()
     }
@@ -73,17 +76,18 @@ struct SoloTeacherMain {
         }
     }
 
-    private static func runRenderShot(to path: String, miniBar: Bool) {
+    private static func runRenderShot(to path: String, miniBar: Bool, teacherActive: Bool, dark: Bool) {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
 
-        let model = AppModel(demoMode: true)
+        let model = AppModel(demoMode: true, demoTeacherSpeaking: teacherActive)
         let rootView: AnyView = miniBar
             ? AnyView(MiniBarContentView(model: model).padding(16))
             : AnyView(MenuBarPopoverView(model: model, onQuit: {}).background(Color(nsColor: .windowBackgroundColor)))
 
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         let hostingView = NSHostingView(rootView: rootView)
-        hostingView.appearance = NSAppearance(named: .aqua)
+        hostingView.appearance = appearance
         let fittingSize = hostingView.fittingSize
         let size = NSSize(width: max(1, fittingSize.width), height: max(1, fittingSize.height))
         hostingView.frame = NSRect(origin: .zero, size: size)
@@ -96,7 +100,7 @@ struct SoloTeacherMain {
         )
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.appearance = NSAppearance(named: .aqua)
+        window.appearance = appearance
         window.contentView = hostingView
         window.layoutIfNeeded()
         hostingView.layoutSubtreeIfNeeded()
@@ -138,12 +142,15 @@ struct SoloTeacherMain {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model: AppModel
+    private let openControlsOnLaunch: Bool
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private let miniBar = MiniBarPanelController()
+    private var controlsWindow: NSWindow?
 
-    init(demoMode: Bool) {
+    init(demoMode: Bool, openControlsOnLaunch: Bool = false) {
         self.model = AppModel(demoMode: demoMode)
+        self.openControlsOnLaunch = openControlsOnLaunch
         super.init()
     }
 
@@ -163,13 +170,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
+        let openControls: () -> Void = { [weak self] in
+            self?.toggleControlsWindow()
+        }
+
         model.onMiniBarVisibilityChange = { [weak self] visible in
             guard let self else { return }
-            self.miniBar.updateVisibility(visible: visible, model: self.model)
+            self.miniBar.updateVisibility(visible: visible, model: self.model, onOpenControls: openControls)
         }
 
         model.start()
-        miniBar.updateVisibility(visible: model.settings.showMiniBar, model: model)
+        miniBar.updateVisibility(visible: model.settings.showMiniBar, model: model, onOpenControls: openControls)
+
+        // Open the controls window automatically when explicitly requested (`--open`) or on first run
+        // before any teacher is configured, so the app is reachable even if the MacBook notch hides the menu bar icon.
+        if openControlsOnLaunch || model.settings.teacherNames.isEmpty {
+            showControlsWindow()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showControlsWindow()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -177,12 +199,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func togglePopover() {
-        guard let button = statusItem?.button else { return }
+        guard let button = statusItem?.button else {
+            toggleControlsWindow()
+            return
+        }
         if popover.isShown {
             popover.performClose(nil)
         } else {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }
+    }
+
+    private func toggleControlsWindow() {
+        if let window = controlsWindow, window.isVisible, window.isOnActiveSpace {
+            window.orderOut(nil)
+        } else {
+            showControlsWindow()
+        }
+    }
+
+    private func showControlsWindow() {
+        if let existing = controlsWindow {
+            existing.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            existing.makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let hostingController = NSHostingController(
+            rootView: MenuBarPopoverView(model: model) {
+                NSApplication.shared.terminate(nil)
+            }
+        )
+        let window = NSWindow(contentViewController: hostingController)
+        window.title = AppConfig.appName
+        window.styleMask = [.titled, .closable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.level = .floating
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        self.controlsWindow = window
     }
 }

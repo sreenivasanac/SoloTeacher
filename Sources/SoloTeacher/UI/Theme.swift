@@ -22,5 +22,5 @@ enum Theme {
     // Radii & spacing
     static let cardRadius: CGFloat = 10
     static let pillRadius: CGFloat = 8
-    static let popoverWidth: CGFloat = 336
+    static let popoverWidth: CGFloat = 352
 }

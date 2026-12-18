@@ -21,14 +21,15 @@ struct DuckingEngineTests {
         #expect(decision.targetGain == 1.0)
     }
 
-    @Test("Student speaking ducks to student volume")
+    @Test("Student speaking ducks to perceptual student volume")
     func studentSpeaking() {
         let decision = DuckingEngine.evaluate(
             activeSpeakerNames: ["Arjun Rao"],
             settings: defaultSettings
         )
         #expect(decision.mode == .studentSpeaking(names: ["Arjun Rao"]))
-        #expect(decision.targetGain == 0.15)
+        #expect(decision.targetGain == DuckingEngine.perceptualGain(for: 0.15))
+        #expect(decision.targetGain < 0.02)
         #expect(decision.mode.isDucked)
     }
 
@@ -48,7 +49,7 @@ struct DuckingEngineTests {
         settings.teacherVolume = 0.85
         let decision = DuckingEngine.evaluate(activeSpeakerNames: [], settings: settings)
         #expect(decision.mode == .idle)
-        #expect(decision.targetGain == 0.85)
+        #expect(decision.targetGain == DuckingEngine.perceptualGain(for: 0.85))
     }
 
     @Test("Hear Everyone bypass forces full volume even when student speaks")

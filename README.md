@@ -7,21 +7,25 @@ SoloTeacher is a macOS menu bar companion for Zoom Desktop that keeps your teach
 
 ## Screenshots
 
-| Menu bar popover | Floating mini bar |
+| Student ducked (Light) | Teacher singing (Dark) |
 | --- | --- |
-| ![SoloTeacher menu bar popover showing active speaker ducked to 12%, Teacher and Other Students sliders, fade speed, and teacher picker](docs/screenshots/popover.png) | ![SoloTeacher floating always-on-top mini bar showing active speaker, ducked level, and Solo toggle](docs/screenshots/minibar.png) |
-| *Menu bar popover with demo class data* | *Always-on-top mini bar (does not steal focus from Zoom)* |
+| ![SoloTeacher popover in Light mode showing student Kavitha Subramanian ducked to 15%, Fade and Lookahead controls, and teacher Meenakshi Sundaram selected](docs/screenshots/popover.png) | ![SoloTeacher popover in Dark mode showing teacher Meenakshi Sundaram singing at 100% volume with Lookahead set to 200 ms](docs/screenshots/popover-teacher.png) |
+| *Student repeating a line, ducked to 15% (Light mode)* | *Teacher singing at full volume (Dark mode)* |
+
+![SoloTeacher floating always-on-top mini bar showing active speaker Kavitha Subramanian ducked to 15%, Solo toggle, and controls button](docs/screenshots/minibar.png)
+*Always-on-top floating mini bar (does not steal focus from Zoom; click the sliders icon to open controls even on notched MacBooks)*
 
 ## Features
 
-- Independent **Teacher** and **Other Students** volume sliders (from 0% mute to 100%).
+- Independent **Teacher** and **Other Students** volume sliders (0% mute to 100%) using a perceptual volume curve (`slider^2.5`) so low slider values sound genuinely quiet.
 - Automatic active-speaker ducking via Zoom Desktop's Accessibility tree, with no host permission and no changes to what anyone else in the meeting hears.
+- **Lookahead audio buffer** (`0 ms`, `150 ms`, `200 ms`, `300 ms`) that delays Zoom playback slightly in a lock-free ring buffer so Zoom's Speaker View focus switches to your teacher before their first syllable reaches your headphones.
 - Native macOS CoreAudio Process Tap (`AudioHardwareCreateProcessTap`), so no virtual audio driver (BlackHole, Loopback) is needed and Zoom's Original Sound for Musicians stays intact.
 - Overlap and silence protection: stays at Teacher volume when the teacher overlaps a student and during silence between lines so the next phrase is not clipped.
-- Configurable smooth fade (50 ms, 90 ms, or 150 ms) to avoid abrupt cuts.
+- Configurable fade (`0 ms` instant cut, `50 ms`, `90 ms`, or `150 ms`).
 - Global keyboard shortcut (`⌘⇧E`) to toggle **Hear Everyone** on and off without requiring Input Monitoring permission.
-- Saved teacher name(s) remembered across classes, with automatic Host badge highlighting.
-- Optional floating always-on-top mini bar showing who is speaking and the current gain level.
+- Saved teacher name(s) remembered across classes, with a scrollable list of all participants detected during the session and automatic Host badge highlighting.
+- Optional floating always-on-top mini bar with a quick controls button, plus Spotlight/Applications reopen support so you can open SoloTeacher even when a MacBook notch hides its menu bar icon.
 
 ## How it works and current limits
 
@@ -35,10 +39,12 @@ Known limits:
 - **Overlap:** If a student sings at the exact same second as the teacher, Zoom delivers both in one mixed stream. SoloTeacher keeps Teacher volume up during overlap so you do not miss the teacher.
 - **Speaker View recommended on Zoom 7.x:** In Zoom 7.x Gallery View, Zoom's accessibility labels do not always mark who is talking when multiple people are unmuted. Switch Zoom to **Speaker View** (without pinning a student) for automatic speaker detection.
 
+- **Active macOS Space:** macOS Accessibility hides windows that are in Full Screen on a different Space. Keep Zoom on your active Space (or stay on Zoom's Full Screen Space, where the floating Mini Bar stays visible) so SoloTeacher can read active-speaker changes continuously.
+
 ## Status
 
-- Verified: Swift 6 build, 15 unit tests (`DuckingEngine`, `GainRamper`, `ZoomAXParser`), signed `.app` bundle (`Developer ID Application`), `--dump` Zoom audio process discovery on macOS 26.7.4 (Apple Silicon) with Zoom 7.1.9, and offscreen Retina UI renders.
-- Not yet tested live: an active multi-participant Zoom music class session (both Accessibility active-speaker switching and live CoreAudio Process Tap output with real singing), Intel Macs, and notarized download on a second Mac.
+- Verified: Swift 6 build, 18 unit tests (`DuckingEngine`, `GainRamper`, `DelayLine`, `ZoomAXParser`), signed `.app` bundle (`Developer ID Application`), and live multi-participant Zoom music class testing on macOS 26.7.4 (Apple Silicon) with Zoom 7.1.9 (4.7 ms average AX read latency, ~7.8% CPU, smooth lookahead ducking).
+- Not yet tested: Intel Macs and notarized downloads on a second Mac.
 
 ## Quick start
 
@@ -82,7 +88,8 @@ Sources/
   SoloTeacherCore/
     AppConfig.swift             # App name, bundle ID, version, Zoom bundle prefixes
     AppSettings.swift           # Persisted settings JSON
-    DuckingEngine.swift         # Speaker -> target gain state machine
+    DelayLine.swift             # Lock-free lookahead playback ring buffer
+    DuckingEngine.swift         # Speaker -> perceptual target gain state machine
     GainRamper.swift            # Sample-accurate smooth fade ramper
     ZoomAXParser.swift          # Zoom 6.x/7.x AXTabGroup & Speaker View parser
   SoloTeacher/

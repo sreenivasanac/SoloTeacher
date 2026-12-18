@@ -13,7 +13,9 @@ struct MenuBarPopoverView: View {
                 permissionsBanner
             }
 
-            if model.needsSpeakerViewHint {
+            if model.isZoomInMeetingOnAnotherSpace {
+                otherSpaceHintBanner
+            } else if model.needsSpeakerViewHint {
                 speakerViewHintBanner
             }
 
@@ -158,6 +160,26 @@ struct MenuBarPopoverView: View {
         )
     }
 
+    private var otherSpaceHintBanner: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "macwindow.on.rectangle")
+                .font(.system(size: 11.5))
+                .foregroundStyle(Theme.warningAccent)
+                .padding(.top, 1)
+            Text("Zoom is in Full Screen or another Space. Keep Zoom on this Space to track who is singing.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: Theme.pillRadius)
+                .fill(Theme.warningSoftFill)
+        )
+    }
+
     private var speakerViewHintBanner: some View {
         HStack(spacing: 7) {
             Image(systemName: "rectangle.inset.filled.and.person.filled")
@@ -239,13 +261,35 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Picker("Fade", selection: $model.settings.fadeDurationMs) {
+                    Text("0 ms").tag(0.0)
                     Text("50 ms").tag(50.0)
                     Text("90 ms").tag(90.0)
                     Text("150 ms").tag(150.0)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 174)
+                .frame(width: 224)
+                .controlSize(.small)
+            }
+
+            // Lookahead playback delay (compensates for Zoom's 100-200 ms Speaker View switch lag)
+            HStack {
+                Text("Lookahead")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .help("Delays Zoom audio slightly so Zoom switches focus to your teacher before their first note reaches your ears.")
+                Spacer()
+                Picker("Lookahead", selection: $model.settings.lookaheadMs) {
+                    Text("0 ms").tag(0.0)
+                    Text("150 ms").tag(150.0)
+                    Text("200 ms").tag(200.0)
+                    Text("300 ms").tag(300.0)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 224)
                 .controlSize(.small)
             }
         }
@@ -268,8 +312,8 @@ struct MenuBarPopoverView: View {
                 Text("Teacher(s)")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
-                if model.meetingSnapshot.isInMeeting {
-                    Text("\(model.meetingSnapshot.participants.count) in Zoom")
+                if !model.knownParticipants.isEmpty {
+                    Text("\(model.knownParticipants.count) in Zoom")
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -283,46 +327,49 @@ struct MenuBarPopoverView: View {
             }
 
             // Detected Zoom participants (excluding self)
-            let remoteParticipants = model.meetingSnapshot.participants.filter { !$0.isMe }
+            let remoteParticipants = model.knownParticipants.filter { !$0.isMe }
             if !remoteParticipants.isEmpty {
-                VStack(spacing: 4) {
-                    ForEach(remoteParticipants.prefix(6)) { participant in
-                        let selected = model.isSavedTeacher(participant.displayName)
-                        Button {
-                            model.toggleTeacher(participant.displayName)
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(selected ? Theme.teacherAccent : .secondary)
-                                Text(participant.displayName)
-                                    .font(.system(size: 12))
-                                    .lineLimit(1)
-                                if participant.isHost || participant.isCoHost {
-                                    Text(participant.isHost ? "Host" : "Co-Host")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1.5)
-                                        .background(Capsule().fill(Theme.teacherSoftFill))
-                                        .foregroundStyle(Theme.teacherAccent)
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(remoteParticipants) { participant in
+                            let selected = model.isSavedTeacher(participant.displayName)
+                            Button {
+                                model.toggleTeacher(participant.displayName)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(selected ? Theme.teacherAccent : .secondary)
+                                    Text(participant.displayName)
+                                        .font(.system(size: 12))
+                                        .lineLimit(1)
+                                    if participant.isHost || participant.isCoHost {
+                                        Text(participant.isHost ? "Host" : "Co-Host")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(Capsule().fill(Theme.teacherSoftFill))
+                                            .foregroundStyle(Theme.teacherAccent)
+                                    }
+                                    Spacer()
+                                    if let isMuted = participant.isMuted {
+                                        Image(systemName: isMuted ? "mic.slash" : "mic.fill")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(isMuted ? .tertiary : .secondary)
+                                    }
                                 }
-                                Spacer()
-                                if let isMuted = participant.isMuted {
-                                    Image(systemName: isMuted ? "mic.slash" : "mic.fill")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(isMuted ? .tertiary : .secondary)
-                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(selected ? Theme.teacherSoftFill : Color.clear)
+                                )
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(selected ? Theme.teacherSoftFill : Color.clear)
-                            )
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
+                .frame(maxHeight: 165)
             }
 
             // Add teacher by name (works even before class starts)
@@ -397,13 +444,16 @@ struct MenuBarPopoverView: View {
     }
 
     private var statusSubtitle: String {
-        let pct = Int(round(model.appliedGain * 100))
+        let pct = Int(round(displayedVolumePercent))
         switch model.decision.mode {
         case .bypassed:
             return "Hear Everyone · \(pct)%"
         case .noTeacherSelected:
             return "Add your teacher below · \(pct)%"
         case .idle:
+            if model.isZoomInMeetingOnAnotherSpace {
+                return "Other Space · \(pct)%"
+            }
             return model.meetingSnapshot.isInMeeting
                 ? "Ready for teacher · \(pct)%"
                 : "Waiting for Zoom meeting"
@@ -411,6 +461,14 @@ struct MenuBarPopoverView: View {
             return "Teacher · \(pct)%"
         case .studentSpeaking:
             return pct == 0 ? "Student · Muted" : "Student · Ducked to \(pct)%"
+        }
+    }
+
+    private var displayedVolumePercent: Double {
+        switch model.decision.mode {
+        case .bypassed, .noTeacherSelected: return 100
+        case .teacherSpeaking, .idle: return Double(model.settings.teacherVolume) * 100
+        case .studentSpeaking: return Double(model.settings.studentVolume) * 100
         }
     }
 

@@ -9,16 +9,18 @@ nonisolated final class AudioGainBridge: Sendable {
     private struct State: Sendable {
         var targetGain: Float = 1.0
         var fadeDurationMs: Double = 90.0
+        var lookaheadMs: Double = 200.0
         var lastPeakLevel: Float = 0.0
         var appliedGain: Float = 1.0
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
-    func setTarget(gain: Float, fadeDurationMs: Double) {
+    func setTarget(gain: Float, fadeDurationMs: Double, lookaheadMs: Double) {
         lock.withLock { state in
             state.targetGain = max(0, min(1, gain))
-            state.fadeDurationMs = max(10, min(500, fadeDurationMs))
+            state.fadeDurationMs = max(0, min(500, fadeDurationMs))
+            state.lookaheadMs = max(0, min(400, lookaheadMs))
         }
     }
 
@@ -27,8 +29,13 @@ nonisolated final class AudioGainBridge: Sendable {
     }
 
     /// Called exclusively from the real-time CoreAudio IOProc thread. Never blocks.
-    func readTargetNonBlocking(fallbackGain: Float, fallbackFadeMs: Double) -> (Float, Double) {
-        lock.withLockIfAvailable { ($0.targetGain, $0.fadeDurationMs) } ?? (fallbackGain, fallbackFadeMs)
+    func readTargetNonBlocking(
+        fallbackGain: Float,
+        fallbackFadeMs: Double,
+        fallbackLookaheadMs: Double
+    ) -> (Float, Double, Double) {
+        lock.withLockIfAvailable { ($0.targetGain, $0.fadeDurationMs, $0.lookaheadMs) }
+            ?? (fallbackGain, fallbackFadeMs, fallbackLookaheadMs)
     }
 
     /// Called exclusively from the real-time CoreAudio IOProc thread. Never blocks.
@@ -90,8 +97,8 @@ final class ZoomAudioTap {
         status = .idle
     }
 
-    func setTargetGain(_ gain: Float, fadeDurationMs: Double) {
-        gainBridge.setTarget(gain: gain, fadeDurationMs: fadeDurationMs)
+    func setTargetGain(_ gain: Float, fadeDurationMs: Double, lookaheadMs: Double) {
+        gainBridge.setTarget(gain: gain, fadeDurationMs: fadeDurationMs, lookaheadMs: lookaheadMs)
     }
 
     func refreshTapIfNeeded(forceRebuild: Bool = false) {
@@ -188,6 +195,7 @@ final class ZoomAudioTap {
             ramper: GainRamper(initialGain: initialSnapshot.appliedGain),
             lastTargetGain: initialSnapshot.appliedGain,
             lastFadeMs: 90.0,
+            lastLookaheadMs: 200.0,
             sampleRate: sampleRate,
             tapInputBufferOffset: tapInputOffset
         )
@@ -299,8 +307,10 @@ final class ZoomAudioTap {
 /// Owned exclusively by the CoreAudio IOProc real-time thread (single-writer, single-reader).
 nonisolated private final class RealtimeAudioState: @unchecked Sendable {
     var ramper: GainRamper
+    var delayLine: DelayLine
     var lastTargetGain: Float
     var lastFadeMs: Double
+    var lastLookaheadMs: Double
     let sampleRate: Double
     /// Number of input streams contributed by the output sub-device (e.g. a duplex USB headset's mic).
     /// The aggregate device appends the process tap stream after the sub-device's input streams.
@@ -310,12 +320,17 @@ nonisolated private final class RealtimeAudioState: @unchecked Sendable {
         ramper: GainRamper,
         lastTargetGain: Float,
         lastFadeMs: Double,
+        lastLookaheadMs: Double,
         sampleRate: Double,
         tapInputBufferOffset: Int
     ) {
         self.ramper = ramper
+        // Pre-allocate 0.5 seconds of stereo ring buffer (zero real-time allocations).
+        let maxDelayFrames = max(4096, Int(ceil(sampleRate * 0.5)))
+        self.delayLine = DelayLine(maxFrames: maxDelayFrames, channelCount: 2)
         self.lastTargetGain = lastTargetGain
         self.lastFadeMs = lastFadeMs
+        self.lastLookaheadMs = lastLookaheadMs
         self.sampleRate = sampleRate
         self.tapInputBufferOffset = max(0, tapInputBufferOffset)
     }
@@ -325,12 +340,15 @@ nonisolated private final class RealtimeAudioState: @unchecked Sendable {
         outOutputData: UnsafeMutablePointer<AudioBufferList>,
         bridge: AudioGainBridge
     ) {
-        let (targetGain, fadeMs) = bridge.readTargetNonBlocking(
+        let (targetGain, fadeMs, lookaheadMs) = bridge.readTargetNonBlocking(
             fallbackGain: lastTargetGain,
-            fallbackFadeMs: lastFadeMs
+            fallbackFadeMs: lastFadeMs,
+            fallbackLookaheadMs: lastLookaheadMs
         )
         lastTargetGain = targetGain
         lastFadeMs = fadeMs
+        lastLookaheadMs = lookaheadMs
+        let delayFrames = Int(round((lookaheadMs / 1000.0) * sampleRate))
 
         let inputBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
         let outputBuffers = UnsafeMutableAudioBufferListPointer(outOutputData)
@@ -355,9 +373,21 @@ nonisolated private final class RealtimeAudioState: @unchecked Sendable {
             let channels = max(1, Int(min(inBuf.mNumberChannels, outBuf.mNumberChannels)))
             let byteCount = min(Int(inBuf.mDataByteSize), Int(outBuf.mDataByteSize))
             let frameCount = byteCount / (MemoryLayout<Float>.size * channels)
+            let inPtr = inRaw.assumingMemoryBound(to: Float.self)
+            let outPtr = outRaw.assumingMemoryBound(to: Float.self)
+
+            // 1. Delay incoming Zoom audio into outPtr via the lookahead ring buffer.
+            delayLine.processInterleaved(
+                input: inPtr,
+                output: outPtr,
+                frameCount: frameCount,
+                channels: channels,
+                delayFrames: delayFrames
+            )
+            // 2. Apply gain ramp in-place on the delayed audio using the *current* speaker decision.
             peak = ramper.processInterleaved(
-                input: inRaw.assumingMemoryBound(to: Float.self),
-                output: outRaw.assumingMemoryBound(to: Float.self),
+                input: outPtr,
+                output: outPtr,
                 frameCount: frameCount,
                 channelCount: channels,
                 targetGain: targetGain,
@@ -377,31 +407,41 @@ nonisolated private final class RealtimeAudioState: @unchecked Sendable {
             let inPtr = inRaw.assumingMemoryBound(to: Float.self)
             let startRamper = ramper
             var finalRamper = ramper
+            var processedFrames = 0
 
             for ch in 0..<mappedOutputs {
                 let outBuf = outputBuffers[ch]
                 guard let outRaw = outBuf.mData else { continue }
                 let outFrames = Int(outBuf.mDataByteSize) / MemoryLayout<Float>.size
                 let frameCount = min(inFrames, outFrames)
+                processedFrames = max(processedFrames, frameCount)
                 let outPtr = outRaw.assumingMemoryBound(to: Float.self)
-                var chRamper = startRamper
-                // Advance sample-by-sample per channel using GainRamper's exact step rate.
+                // Copy de-interleaved channel into outPtr first, then delay + gain in-place.
                 for frame in 0..<frameCount {
-                    var sample = inPtr[frame * inChannels + ch]
-                    var outSample: Float = 0
-                    let p = chRamper.processPlanar(
-                        input: &sample,
-                        output: &outSample,
-                        frameCount: 1,
-                        targetGain: targetGain,
-                        sampleRate: sampleRate,
-                        fadeDurationMs: fadeMs
-                    )
-                    outPtr[frame] = outSample
-                    if p > peak { peak = p }
+                    outPtr[frame] = inPtr[frame * inChannels + ch]
                 }
+                if ch < delayLine.channelCount {
+                    delayLine.processPlanarChannel(
+                        input: outPtr,
+                        output: outPtr,
+                        frameCount: frameCount,
+                        channelIndex: ch,
+                        delayFrames: delayFrames
+                    )
+                }
+                var chRamper = startRamper
+                let p = chRamper.processPlanar(
+                    input: outPtr,
+                    output: outPtr,
+                    frameCount: frameCount,
+                    targetGain: targetGain,
+                    sampleRate: sampleRate,
+                    fadeDurationMs: fadeMs
+                )
+                if p > peak { peak = p }
                 finalRamper = chRamper
             }
+            delayLine.advanceWriteFrame(by: processedFrames)
             ramper = finalRamper
             if outputBuffers.count > mappedOutputs {
                 zeroOutput(outputBuffers, startingAt: mappedOutputs)
@@ -411,16 +451,33 @@ nonisolated private final class RealtimeAudioState: @unchecked Sendable {
             let pairCount = min(tapBufferCount, outputBuffers.count)
             let startRamper = ramper
             var finalRamper = ramper
+            var processedFrames = 0
             for index in 0..<pairCount {
                 let inBuf = inputBuffers[tapStart + index]
                 let outBuf = outputBuffers[index]
                 guard let inRaw = inBuf.mData, let outRaw = outBuf.mData else { continue }
                 let byteCount = min(Int(inBuf.mDataByteSize), Int(outBuf.mDataByteSize))
                 let frameCount = byteCount / MemoryLayout<Float>.size
+                processedFrames = max(processedFrames, frameCount)
+                let inPtr = inRaw.assumingMemoryBound(to: Float.self)
+                let outPtr = outRaw.assumingMemoryBound(to: Float.self)
+
+                if index < delayLine.channelCount {
+                    delayLine.processPlanarChannel(
+                        input: inPtr,
+                        output: outPtr,
+                        frameCount: frameCount,
+                        channelIndex: index,
+                        delayFrames: delayFrames
+                    )
+                } else {
+                    outPtr.update(from: inPtr, count: frameCount)
+                }
+
                 var channelRamper = startRamper
                 let chPeak = channelRamper.processPlanar(
-                    input: inRaw.assumingMemoryBound(to: Float.self),
-                    output: outRaw.assumingMemoryBound(to: Float.self),
+                    input: outPtr,
+                    output: outPtr,
                     frameCount: frameCount,
                     targetGain: targetGain,
                     sampleRate: sampleRate,
@@ -429,6 +486,7 @@ nonisolated private final class RealtimeAudioState: @unchecked Sendable {
                 if chPeak > peak { peak = chPeak }
                 finalRamper = channelRamper
             }
+            delayLine.advanceWriteFrame(by: processedFrames)
             ramper = finalRamper
             if outputBuffers.count > pairCount {
                 zeroOutput(outputBuffers, startingAt: pairCount)

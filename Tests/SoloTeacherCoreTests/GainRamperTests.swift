@@ -73,4 +73,27 @@ struct GainRamperTests {
         }
         #expect(ramper.currentGain > 0.0)
     }
+
+    @Test("0 ms fade snaps to target gain immediately on first frame")
+    func zeroMsInstantCut() {
+        var ramper = GainRamper(initialGain: 1.0)
+        let input: [Float] = [0.8, 0.8, 0.8, 0.8]
+        var output: [Float] = [0, 0, 0, 0]
+
+        _ = input.withUnsafeBufferPointer { inPtr in
+            output.withUnsafeMutableBufferPointer { outPtr in
+                ramper.processPlanar(
+                    input: inPtr.baseAddress!,
+                    output: outPtr.baseAddress!,
+                    frameCount: input.count,
+                    targetGain: 0.0,
+                    sampleRate: 48_000,
+                    fadeDurationMs: 0
+                )
+            }
+        }
+
+        #expect(ramper.currentGain == 0.0)
+        #expect(output == [0, 0, 0, 0])
+    }
 }

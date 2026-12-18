@@ -60,7 +60,7 @@ public enum DuckingEngine {
         guard !cleanSpeakers.isEmpty else {
             return DuckingDecision(
                 mode: .idle,
-                targetGain: settings.teacherVolume,
+                targetGain: perceptualGain(for: settings.teacherVolume),
                 displaySpeakerLabel: "Listening for class"
             )
         }
@@ -72,16 +72,26 @@ public enum DuckingEngine {
         if !teacherSpeakers.isEmpty {
             return DuckingDecision(
                 mode: .teacherSpeaking(names: teacherSpeakers),
-                targetGain: settings.teacherVolume,
+                targetGain: perceptualGain(for: settings.teacherVolume),
                 displaySpeakerLabel: teacherSpeakers.joined(separator: ", ")
             )
         }
 
         return DuckingDecision(
             mode: .studentSpeaking(names: cleanSpeakers),
-            targetGain: settings.studentVolume,
+            targetGain: perceptualGain(for: settings.studentVolume),
             displaySpeakerLabel: cleanSpeakers.joined(separator: ", ")
         )
+    }
+
+    /// Maps a 0...1 UI volume slider to a perceptual linear amplitude multiplier.
+    /// Human hearing is logarithmic: 0.20 linear is only -14 dB (still sounds ~65% loud),
+    /// whereas `pow(0.20, 2.5) ≈ 0.018` (-35 dB) sounds genuinely quiet in the background.
+    public static func perceptualGain(for sliderValue: Float) -> Float {
+        let clamped = max(0, min(1, sliderValue))
+        if clamped <= 0 { return 0 }
+        if clamped >= 1 { return 1 }
+        return pow(clamped, 2.5)
     }
 
     public static func isTeacher(speakerName: String, normalizedTeachers: [String]) -> Bool {

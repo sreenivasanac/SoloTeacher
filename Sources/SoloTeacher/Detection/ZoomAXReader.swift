@@ -6,9 +6,9 @@ import SoloTeacherCore
 /// Reads Zoom Desktop (`us.zoom.xos`) windows via macOS Accessibility API
 /// and hands flat `RawAXElement` snapshots to `ZoomAXParser`.
 nonisolated enum ZoomAXReader {
-    private static let maxDepth = 10
-    private static let maxVisitedNodes = 500
-    private static let maxRetainedElements = 200
+    private static let maxDepth = 4
+    private static let maxVisitedNodes = 200
+    private static let maxRetainedElements = 120
 
     static func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
         if prompt {
@@ -98,25 +98,48 @@ nonisolated enum ZoomAXReader {
         guard depth <= maxDepth, visited < maxVisitedNodes, results.count < maxRetainedElements else { return }
         visited += 1
 
+        // Read role first so we skip irrelevant leaf controls (buttons, images, checkboxes)
+        // without issuing 4 wasted AX IPC attribute reads per node.
         let role = readString(element, attribute: kAXRoleAttribute as CFString)
-        let identifier = readString(element, attribute: kAXIdentifierAttribute as CFString)
-        let title = readString(element, attribute: kAXTitleAttribute as CFString)
-        let description = readString(element, attribute: kAXDescriptionAttribute as CFString)
-        let value = readString(element, attribute: kAXValueAttribute as CFString)
 
-        if role == "AXTabGroup" || role == "AXStaticText" || (!title.isEmpty && title.localizedCaseInsensitiveContains("talking:")) {
-            let frame = (role == "AXTabGroup") ? readFrame(element) : .zero
+        if role == "AXTabGroup" {
+            let description = readString(element, attribute: kAXDescriptionAttribute as CFString)
+            let title = description.isEmpty ? readString(element, attribute: kAXTitleAttribute as CFString) : ""
+            let frame = readFrame(element)
             results.append(RawAXElement(
                 role: role,
-                identifier: identifier,
+                identifier: "",
                 title: title,
                 description: description,
-                value: value,
+                value: "",
                 frame: frame
             ))
+            // Video tiles only contain profile/mute sub-buttons; no need to descend.
+            return
         }
 
-        guard visited < maxVisitedNodes, results.count < maxRetainedElements else { return }
+        if role == "AXStaticText" {
+            let value = readString(element, attribute: kAXValueAttribute as CFString)
+            let title = value.isEmpty ? readString(element, attribute: kAXTitleAttribute as CFString) : ""
+            if !value.isEmpty || !title.isEmpty {
+                results.append(RawAXElement(
+                    role: role,
+                    identifier: "",
+                    title: title,
+                    description: "",
+                    value: value,
+                    frame: .zero
+                ))
+            }
+            return
+        }
+
+        // Only descend into container roles that can hold participant tiles or Talking banners.
+        guard role == "AXWindow" || role == "AXGroup" || role == "AXScrollArea" || role == "AXSplitGroup" || role == "AXList" else {
+            return
+        }
+
+        guard depth < maxDepth, visited < maxVisitedNodes, results.count < maxRetainedElements else { return }
         guard let children = copyAXArray(element, attribute: kAXChildrenAttribute as CFString) else { return }
         for child in children {
             guard visited < maxVisitedNodes, results.count < maxRetainedElements else { break }

@@ -81,9 +81,10 @@ public struct GainRamper: Sendable {
     }
 
     private func stepPerFrame(sampleRate: Double, fadeDurationMs: Double) -> Double {
-        let clampedMs = max(1.0, fadeDurationMs)
+        // 0 ms means instant cut (full 0...1 range in a single frame).
+        guard fadeDurationMs > 0 else { return 1.0 }
         let clampedRate = max(8_000.0, sampleRate)
-        let totalFrames = (clampedMs / 1000.0) * clampedRate
+        let totalFrames = (fadeDurationMs / 1000.0) * clampedRate
         return 1.0 / max(1.0, totalFrames)
     }
 
