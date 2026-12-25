@@ -82,6 +82,9 @@ final class ZoomAudioTap {
     private let listenerQueue = DispatchQueue(label: "com.sreenivasanac.soloteacher.coreaudio-listeners")
     private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
     private var processListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var outputSampleRateListenerBlock: AudioObjectPropertyListenerBlock?
+    private var observedOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var outputSampleRateListenerGeneration: UInt64 = 0
 
     func startMonitoring() {
         guard !isMonitoring else { return }
@@ -217,9 +220,11 @@ final class ZoomAudioTap {
 
         self.tappedProcessIDs = processObjectIDs
         self.currentOutputDeviceID = outputDeviceID
+        installOutputSampleRateListener(on: outputDeviceID)
     }
 
     private func teardownTap() {
+        removeOutputSampleRateListener()
         if let ioProcID, aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, ioProcID)
             AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
@@ -268,7 +273,45 @@ final class ZoomAudioTap {
         AudioObjectAddPropertyListenerBlock(CoreAudioHelpers.systemObjectID, &procAddr, listenerQueue, procBlock)
     }
 
+    private func installOutputSampleRateListener(on deviceID: AudioDeviceID) {
+        removeOutputSampleRateListener()
+        guard deviceID != kAudioObjectUnknown else { return }
+        outputSampleRateListenerGeneration &+= 1
+        let expectedGeneration = outputSampleRateListenerGeneration
+        var rateAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.outputSampleRateListenerGeneration == expectedGeneration else { return }
+                // Bluetooth headsets switch sample rate & channels (e.g. 48 kHz stereo <-> 16 kHz mono HFP).
+                // Rebuild the aggregate device so sampleRate and stream formats stay in sync.
+                self.refreshTapIfNeeded(forceRebuild: true)
+            }
+        }
+        outputSampleRateListenerBlock = block
+        observedOutputDeviceID = deviceID
+        AudioObjectAddPropertyListenerBlock(deviceID, &rateAddr, listenerQueue, block)
+    }
+
+    private func removeOutputSampleRateListener() {
+        outputSampleRateListenerGeneration &+= 1
+        if let block = outputSampleRateListenerBlock, observedOutputDeviceID != kAudioObjectUnknown {
+            var rateAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(observedOutputDeviceID, &rateAddr, listenerQueue, block)
+        }
+        outputSampleRateListenerBlock = nil
+        observedOutputDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    }
+
     private func removeHardwareListeners() {
+        removeOutputSampleRateListener()
         if let outputBlock = defaultOutputListenerBlock {
             var outputAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -363,33 +406,23 @@ nonisolated private final class RealtimeAudioState: @unchecked Sendable {
         var peak: Float = 0
 
         if tapBufferCount == 1 && outputBuffers.count == 1 {
-            // Interleaved tap -> interleaved output (most common macOS path).
+            // Interleaved tap -> interleaved output (handles stereo->stereo, stereo->mono Bluetooth HFP, mono->stereo).
             let inBuf = inputBuffers[tapStart]
             let outBuf = outputBuffers[0]
             guard let inRaw = inBuf.mData, let outRaw = outBuf.mData else {
                 zeroOutput(outputBuffers)
                 return
             }
-            let channels = max(1, Int(min(inBuf.mNumberChannels, outBuf.mNumberChannels)))
-            let byteCount = min(Int(inBuf.mDataByteSize), Int(outBuf.mDataByteSize))
-            let frameCount = byteCount / (MemoryLayout<Float>.size * channels)
-            let inPtr = inRaw.assumingMemoryBound(to: Float.self)
-            let outPtr = outRaw.assumingMemoryBound(to: Float.self)
-
-            // 1. Delay incoming Zoom audio into outPtr via the lookahead ring buffer.
-            delayLine.processInterleaved(
-                input: inPtr,
-                output: outPtr,
-                frameCount: frameCount,
-                channels: channels,
-                delayFrames: delayFrames
-            )
-            // 2. Apply gain ramp in-place on the delayed audio using the *current* speaker decision.
-            peak = ramper.processInterleaved(
-                input: outPtr,
-                output: outPtr,
-                frameCount: frameCount,
-                channelCount: channels,
+            peak = AudioBufferMixer.processInterleaved(
+                input: inRaw.assumingMemoryBound(to: Float.self),
+                inByteSize: Int(inBuf.mDataByteSize),
+                inChannels: max(1, Int(inBuf.mNumberChannels)),
+                output: outRaw.assumingMemoryBound(to: Float.self),
+                outByteSize: Int(outBuf.mDataByteSize),
+                outChannels: max(1, Int(outBuf.mNumberChannels)),
+                delayLine: &delayLine,
+                delayFrames: delayFrames,
+                ramper: &ramper,
                 targetGain: targetGain,
                 sampleRate: sampleRate,
                 fadeDurationMs: fadeMs
